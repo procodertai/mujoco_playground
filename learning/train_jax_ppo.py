@@ -108,6 +108,9 @@ _NUM_TIMESTEPS = flags.DEFINE_integer(
 _NUM_VIDEOS = flags.DEFINE_integer(
     "num_videos", 1, "Number of videos to record after training."
 )
+_RENDER_CAMERA = flags.DEFINE_string(
+    "render_camera", None, "Model camera name for rollout videos, e.g. track for Go1."
+)
 _NUM_EVALS = flags.DEFINE_integer("num_evals", 5, "Number of evaluations")
 _REWARD_SCALING = flags.DEFINE_float("reward_scaling", 0.1, "Reward scaling")
 _EPISODE_LENGTH = flags.DEFINE_integer("episode_length", 1000, "Episode length")
@@ -554,7 +557,8 @@ def main(argv):
   for i, rollout in enumerate(trajectories):
     traj = rollout[::render_every]
     frames = infer_env.render(
-        traj, height=480, width=640, scene_option=scene_option
+        traj, height=480, width=640, camera=_RENDER_CAMERA.value,
+        scene_option=scene_option
     )
     media.write_video(logdir / f"rollout{i}.mp4", frames, fps=fps)
     print(f"Rollout video saved as '{logdir}/rollout{i}.mp4'.")
