@@ -6,6 +6,7 @@ Run from the Playground virtual environment. This performs no training.
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,12 +20,12 @@ from brax.training import networks as brax_networks
 from brax.training.acme import running_statistics
 import jax
 import jax.numpy as jp
-import mediapy as media
 import numpy as np
 from mujoco_playground import locomotion
 from mujoco_playground._src import mjx_env
 from mujoco_playground._src.locomotion.go1 import base as go1_base
 from mujoco_playground._src.locomotion.go1 import joystick
+import mujoco
 from mujoco import mjx
 
 
@@ -141,9 +142,24 @@ def main():
     if len(turn_rates) > round(2.0 / env.dt):
         print(f"Mean turn rate after first 2 seconds: {np.mean(turn_rates[round(2.0 / env.dt):]):.3f} rad/s", flush=True)
     print(f"Net horizontal displacement: {np.linalg.norm(qpos[:2] - start):.3f} m", flush=True)
-    video = env.render(frames, height=480, width=640, camera=args.camera)
-    media.write_video(output / "forward.mp4", video, fps=1.0 / env.dt / 2)
-    print(f"Video and measurements saved in: {output}")
+    # Persist the replay before rendering so graphics failures don't lose it.
+    # Use video-sized buffers instead of the environment's 4K/8K defaults.
+    env.mj_model.vis.global_.offwidth = 640
+    env.mj_model.vis.global_.offheight = 480
+    env.mj_model.vis.quality.shadowsize = 1024
+    mujoco.mj_saveModel(env.mj_model, str(output / "replay_model.mjb"))
+    fields = ("qpos", "qvel", "mocap_pos", "mocap_quat", "xfrc_applied")
+    np.savez_compressed(
+        output / "replay.npz",
+        **{k: np.stack([getattr(frame.data, k) for frame in frames]) for k in fields},
+        fps=1.0 / env.dt / 2,
+    )
+    print(f"Measurements and replay saved in: {output}", flush=True)
+    print("Releasing JAX; starting video rendering in a fresh process.", flush=True)
+    renderer = Path(__file__).with_name("render_replay.py")
+    # exec replaces this process, releasing its JAX/CUDA allocations before GL.
+    os.execv(sys.executable, [sys.executable, str(renderer), str(output),
+                             "--camera", args.camera])
 
 
 if __name__ == "__main__":
