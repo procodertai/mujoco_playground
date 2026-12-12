@@ -76,6 +76,8 @@ def main():
     parser.add_argument("checkpoint_dir", type=Path)
     parser.add_argument("--camera", default="track", help="Model camera name (default: track)")
     parser.add_argument("--scene", type=Path, help="Custom scene XML; starts facing +X and walks straight")
+    parser.add_argument("--native", action="store_true",
+                        help="Evaluate a custom scene with native MuJoCo and CPU inference")
     parser.add_argument("--terrain-aware", action="store_true",
                         help="Slow down when the probe detects uphill terrain")
     parser.add_argument("--finish-line", action="store_true",
@@ -87,6 +89,8 @@ def main():
     args = parser.parse_args()
     if (args.terrain_aware or args.finish_line) and not args.scene:
         parser.error("--terrain-aware and --finish-line require --scene")
+    if args.native and not args.scene:
+        parser.error("--native requires --scene")
     duration = args.duration if args.duration is not None else (20.0 if args.finish_line else 10.0)
     if not math.isfinite(duration) or duration <= 0.0:
         parser.error("--duration must be finite and positive")
@@ -100,13 +104,23 @@ def main():
     config = locomotion.get_default_config("Go1JoystickFlatTerrain")
     with (root / "config.json").open() as handle:
         config.update(json.load(handle))
+    if args.native:
+        if config.pert_config.enable:
+            parser.error("--native requires a checkpoint with simulated perturbations disabled")
+        jax.config.update("jax_platforms", "cpu")
+    # Command components: forward speed, sideways speed, turning speed.
+    command = jp.array([0.5, 0.0, 0.0 if args.scene else 0.3])
     if args.scene:
         mjx_env.ensure_menagerie_exists()
-        class SceneJoystick(joystick.Joystick):
-            def __init__(self):
-                go1_base.Go1Env.__init__(self, str(args.scene.resolve()), config)
-                self._post_init()
-        env = SceneJoystick()
+        if args.native:
+            from native_rollout import NativeJoystick
+            env = NativeJoystick(args.scene.resolve(), config)
+        else:
+            class SceneJoystick(joystick.Joystick):
+                def __init__(self):
+                    go1_base.Go1Env.__init__(self, str(args.scene.resolve()), config)
+                    self._post_init()
+            env = SceneJoystick()
     else:
         env = locomotion.load("Go1JoystickFlatTerrain", config=config)
     probe = TerrainProbe(copy(env.mj_model)) if args.terrain_aware or args.finish_line else None
@@ -131,41 +145,45 @@ def main():
     num_steps = round(duration / env.dt)
     if num_steps == 0:
         parser.error(f"--duration is shorter than one simulation command step ({env.dt:g} s)")
-    policy = load_saved_policy(saved, env.observation_size, env.action_size)
-    state = jax.jit(env.reset)(jax.random.PRNGKey(1))
-    if args.scene:
-        # The usual reset randomizes heading. Face the obstacle along world +X.
-        qpos = jp.array(env.mj_model.keyframe("home").qpos)
-        qpos = qpos.at[:7].set(jp.array([0, 0, float(qpos[2]), 1, 0, 0, 0]))
-        data = mjx_env.make_data(
-            env.mj_model, qpos=qpos, qvel=jp.zeros(env.mjx_model.nv),
-            ctrl=qpos[7:], impl=config.impl,
-            naconmax=config.naconmax, njmax=config.njmax,
-        )
-        state = state.replace(data=mjx.forward(env.mjx_model, data))
+    if args.native:
+        state = env.reset(jax.random.PRNGKey(1), command)
+        sizes = {name: observation.shape for name, observation in state.obs.items()}
+        policy = load_saved_policy(saved, sizes, env.mj_model.nu)
+        update_command = env.set_speed
 
-    # Command components: forward speed, sideways speed, turning speed.
-    command = jp.array([0.5, 0.0, 0.3])
-    if args.scene:
-        command = jp.array([0.5, 0.0, 0.0])
-    state.info["command"] = command
-    # Keep the environment from sampling a new command during this test.
-    state.info["steps_until_next_cmd"] = jp.array(1_000_000, dtype=jp.int32)
-    # The policy must observe the new command before choosing its first action.
-    state = state.replace(obs=env._get_obs(state.data, state.info))
+        def advance(current, key):
+            action, _ = policy(current.obs, key)
+            following = env.step_actor(current, action)
+            return following, env.get_local_linvel(following.data), env.get_gyro(following.data)[2]
+    else:
+        policy = load_saved_policy(saved, env.observation_size, env.action_size)
+        state = jax.jit(env.reset)(jax.random.PRNGKey(1))
+        if args.scene:
+            # The usual reset randomizes heading. Face the obstacle along world +X.
+            qpos = jp.array(env.mj_model.keyframe("home").qpos)
+            qpos = qpos.at[:7].set(jp.array([0, 0, float(qpos[2]), 1, 0, 0, 0]))
+            data = mjx_env.make_data(
+                env.mj_model, qpos=qpos, qvel=jp.zeros(env.mjx_model.nv),
+                ctrl=qpos[7:], impl=config.impl,
+                naconmax=config.naconmax, njmax=config.njmax,
+            )
+            state = state.replace(data=mjx.forward(env.mjx_model, data))
 
-    @jax.jit
-    def update_command(current, forward_speed):
-        current.info["command"] = current.info["command"].at[0].set(forward_speed)
-        # Refresh the observation before the policy chooses an action.
-        return current.replace(obs=env._get_obs(current.data, current.info))
+        state.info["command"] = command
+        # Keep the environment from sampling a new command during this test.
+        state.info["steps_until_next_cmd"] = jp.array(1_000_000, dtype=jp.int32)
+        state = state.replace(obs=env._get_obs(state.data, state.info))
 
-    @jax.jit
-    def advance(current, key):
-        action, _ = policy(current.obs, key)
-        following = env.step(current, action)
-        # Match the task's turning reward: gyro z is body yaw angular speed.
-        return following, env.get_local_linvel(following.data), env.get_gyro(following.data)[2]
+        @jax.jit
+        def update_command(current, forward_speed):
+            current.info["command"] = current.info["command"].at[0].set(forward_speed)
+            return current.replace(obs=env._get_obs(current.data, current.info))
+
+        @jax.jit
+        def advance(current, key):
+            action, _ = policy(current.obs, key)
+            following = env.step(current, action)
+            return following, env.get_local_linvel(following.data), env.get_gyro(following.data)[2]
 
     speeds, turn_rates, records, frames = [], [], [], []
     start = np.asarray(state.data.qpos[:2]).copy()
@@ -232,7 +250,8 @@ def main():
         if i % 2 == 0:
             # Store only fields required by the renderer, not all contact arrays.
             fields = ("qpos", "qvel", "ctrl", "time", "mocap_pos", "mocap_quat", "xfrc_applied")
-            data = SimpleNamespace(**{k: jax.device_get(getattr(state.data, k)) for k in fields})
+            data = SimpleNamespace(**{k: np.array(jax.device_get(getattr(state.data, k)), copy=True)
+                                      for k in fields})
             frames.append(SimpleNamespace(data=data))
         if bool(state.done):
             terminated = True

@@ -37,6 +37,19 @@ def get_assets() -> Dict[str, bytes]:
   return assets
 
 
+def load_model(xml_path, config, assets):
+  """Load the Go1 model and apply the training controller's gains."""
+  model = mujoco.MjModel.from_xml_string(
+      epath.Path(xml_path).read_text(), assets=assets
+  )
+  model.opt.timestep = config.sim_dt
+  model.opt.ccd_iterations = 20
+  model.dof_damping[6:] = config.Kd
+  model.actuator_gainprm[:, 0] = config.Kp
+  model.actuator_biasprm[:, 1] = -config.Kp
+  return model
+
+
 class Go1Env(mjx_env.MjxEnv):
   """Base class for Go1 environments."""
 
@@ -49,16 +62,7 @@ class Go1Env(mjx_env.MjxEnv):
     super().__init__(config, config_overrides)
 
     self._model_assets = get_assets()
-    self._mj_model = mujoco.MjModel.from_xml_string(
-        epath.Path(xml_path).read_text(), assets=self._model_assets
-    )
-    self._mj_model.opt.timestep = self._config.sim_dt
-    self._mj_model.opt.ccd_iterations = 20
-
-    # Modify PD gains.
-    self._mj_model.dof_damping[6:] = config.Kd
-    self._mj_model.actuator_gainprm[:, 0] = config.Kp
-    self._mj_model.actuator_biasprm[:, 1] = -config.Kp
+    self._mj_model = load_model(xml_path, self._config, self._model_assets)
 
     # Increase offscreen framebuffer size to render at higher resolutions.
     self._mj_model.vis.global_.offwidth = 3840
